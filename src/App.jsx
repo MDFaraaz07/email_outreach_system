@@ -5,7 +5,8 @@ import OutreachManager from './components/OutreachManager';
 import LoginScreen from './components/LoginScreen';
 import CampaignScheduler from './components/CampaignScheduler';
 import CampaignHistory from './components/CampaignHistory';
-import { Users, Mail, Send, LogOut, Loader2, CalendarClock, History } from 'lucide-react';
+import AIPersonalizer from './components/AIPersonalizer';
+import { Users, Mail, Send, LogOut, Loader2, CalendarClock, History, Sparkles } from 'lucide-react';
 import { cn } from './lib/utils';
 import { supabase } from './lib/supabaseClient';
 import logo from './assets/logo.png';
@@ -192,6 +193,19 @@ function App() {
         await supabase.auth.signOut();
     };
 
+    const handleAICompletion = async (action, listId, templateId) => {
+        // Refresh data to see the new list/template
+        await fetchData(session.user.id);
+
+        // select them
+        setActiveListId(listId);
+        setActiveTemplateId(templateId);
+
+        // redirect
+        if (action === 'manual') setActiveTab('outreach');
+        else if (action === 'schedule') setActiveTab('scheduler');
+    };
+
 
     // --- BACKGROUND CAMPAIGN RUNNER ---
     useEffect(() => {
@@ -342,6 +356,9 @@ function App() {
                         <button onClick={() => setActiveTab('scheduler')} className={cn("flex items-center gap-2 px-3 py-1.5 rounded-md text-sm font-medium transition-colors", activeTab === 'scheduler' ? "bg-secondary text-secondary-foreground" : "text-muted-foreground hover:text-foreground")}>
                             <CalendarClock className="w-4 h-4" /> Scheduler
                         </button>
+                        <button onClick={() => setActiveTab('ai_reach')} className={cn("flex items-center gap-2 px-3 py-1.5 rounded-md text-sm font-medium transition-colors", activeTab === 'ai_reach' ? "bg-indigo-50 text-indigo-700 border border-indigo-100" : "text-muted-foreground hover:text-indigo-600")}>
+                            <Sparkles className="w-4 h-4" /> AI Reach
+                        </button>
                         <button onClick={() => setActiveTab('history')} className={cn("flex items-center gap-2 px-3 py-1.5 rounded-md text-sm font-medium transition-colors", activeTab === 'history' ? "bg-secondary text-secondary-foreground" : "text-muted-foreground hover:text-foreground")}>
                             <History className="w-4 h-4" /> History
                         </button>
@@ -356,7 +373,7 @@ function App() {
             {/* Main Content */}
             <main className="flex-1 max-w-7xl mx-auto w-full p-6">
                 <div className="transition-all duration-300 ease-in-out">
-                    {activeTab === 'leads' && (
+                    <div className={cn(activeTab !== 'leads' && "hidden")}>
                         <LeadSheet
                             leadLists={leadLists}
                             setLeadLists={setLeadLists}
@@ -366,8 +383,8 @@ function App() {
                             headers={activeList.headers || []}
                             onUpdateList={updateActiveList}
                         />
-                    )}
-                    {activeTab === 'template' && (
+                    </div>
+                    <div className={cn(activeTab !== 'template' && "hidden")}>
                         <TemplateEditor
                             templates={templates}
                             setTemplates={setTemplates}
@@ -377,23 +394,28 @@ function App() {
                             setTemplate={updateActiveTemplate}
                             headers={activeList.headers || []}
                         />
-                    )}
-                    {activeTab === 'outreach' && (
+                    </div>
+                    <div className={cn(activeTab !== 'outreach' && "hidden")}>
                         <OutreachManager
                             leads={activeList.data || []}
                             headers={activeList.headers || []}
                             template={activeTemplate}
                         />
-                    )}
-                    {activeTab === 'scheduler' && (
+                    </div>
+                    <div className={cn(activeTab !== 'scheduler' && "hidden")}>
                         <CampaignScheduler
                             leadLists={leadLists}
                             templates={templates}
                         />
-                    )}
-                    {activeTab === 'history' && (
+                    </div>
+                    <div className={cn(activeTab !== 'ai_reach' && "hidden")}>
+                        <AIPersonalizer
+                            onComplete={handleAICompletion}
+                        />
+                    </div>
+                    <div className={cn(activeTab !== 'history' && "hidden")}>
                         <CampaignHistory />
-                    )}
+                    </div>
                 </div>
             </main>
         </div>

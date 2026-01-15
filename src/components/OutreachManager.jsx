@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { motion } from 'framer-motion';
 import { Send, AlertCircle, Loader2, ChevronRight, ChevronLeft } from 'lucide-react';
 import { supabase } from '../lib/supabaseClient';
+import { formatDate } from '../lib/utils';
 
 const OutreachManager = ({ leads, headers, template }) => {
     const [sending, setSending] = useState(false);
@@ -37,7 +38,7 @@ const OutreachManager = ({ leads, headers, template }) => {
         if (!userData?.user) return; // Should allow processing but ideally we link to user
 
         const { data: campaign, error: createError } = await supabase.from('campaigns').insert({
-            name: `Manual Run - ${new Date().toLocaleString()}`,
+            name: `Manual Run - ${formatDate(new Date())}`,
             list_id: leads[0]?.list_id, // Best effort guess or null if pure usage
             template_id: template.id,
             status: 'processing',

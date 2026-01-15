@@ -1,0 +1,377 @@
+import React, { useState, useRef } from 'react';
+import Papa from 'papaparse';
+import { Upload, Play, Settings, CheckCircle, Loader2, AlertCircle, FileText, Download, Send } from 'lucide-react';
+import { motion } from 'framer-motion';
+import { supabase } from '../lib/supabaseClient';
+
+const AIPersonalizer = ({ onComplete }) => {
+    const [step, setStep] = useState('upload'); // upload, config, generating, review
+    const [leads, setLeads] = useState([]);
+    const [headers, setHeaders] = useState([]);
+    const [concurrency, setConcurrency] = useState(2);
+    const [progress, setProgress] = useState({ processed: 0, total: 0, successful: 0, failed: 0 });
+    const [isGenerating, setIsGenerating] = useState(false);
+    const fileInputRef = useRef(null);
+
+    // STEP 1: UPLOAD
+    const handleFileUpload = (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+
+        Papa.parse(file, {
+            header: true,
+            skipEmptyLines: true,
+            complete: (results) => {
+                if (results.data && results.data.length > 0) {
+                    setLeads(results.data.map(l => ({
+                        ...l,
+                        _ai_generated_body: null,
+                        _ai_generated_subject: null,
+                        _status: 'pending'
+                    })));
+                    setHeaders(results.meta.fields);
+                    setStep('config');
+                }
+            }
+        });
+    };
+
+    // STEP 2: GENERATION ENGINE
+    const startGeneration = async () => {
+        setStep('generating');
+        setIsGenerating(true);
+        setProgress({ processed: 0, total: leads.length, successful: 0, failed: 0 });
+
+        const queue = [...leads];
+        const processQueue = async () => {
+            const activeBatch = [];
+            while (queue.length > 0 && activeBatch.length < concurrency) {
+                const leadIndex = leads.length - queue.length;
+                // Note: The above index logic is tricky with mutable queue. 
+                // Better to map by ID or index. refactoring loop below.
+                activeBatch.push(queue.shift());
+            }
+        };
+
+        // Revised Batch Logic
+        let currentIndex = 0;
+        const total = leads.length;
+
+        const processLead = async (lead, index) => {
+            try {
+                // Update status to processing
+                setLeads(prev => {
+                    const next = [...prev];
+                    next[index] = { ...next[index], _status: 'processing' };
+                    return next;
+                });
+
+                const webhookUrl = "https://n8n-yhmihuaj.us-west-1.clawcloudrun.com/webhook/email-personalize";
+                const response = await fetch(webhookUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(lead)
+                });
+
+
+                let generatedBody = "";
+                let generatedSubject = "";
+                if (response.ok) {
+                    const data = await response.json();
+                    // Extract email body and subject from response
+                    generatedBody = data.email || data.body || "";
+                    generatedSubject = data.subject || data.subject_line || "";
+                } else {
+                    throw new Error("Webhook error");
+                }
+
+                setLeads(prev => {
+                    const next = [...prev];
+                    next[index] = {
+                        ...next[index],
+                        _ai_generated_body: generatedBody,
+                        _ai_generated_subject: generatedSubject,
+                        _status: 'success'
+                    };
+                    return next;
+                });
+                setProgress(prev => ({ ...prev, processed: prev.processed + 1, successful: prev.successful + 1 }));
+
+            } catch (err) {
+                console.error(err);
+                setLeads(prev => {
+                    const next = [...prev];
+                    next[index] = { ...next[index], _status: 'failed' };
+                    return next;
+                });
+                setProgress(prev => ({ ...prev, processed: prev.processed + 1, failed: prev.failed + 1 }));
+            }
+        };
+
+        // Concurrency Pool
+        const runPool = async () => {
+            const pool = [];
+            for (let i = 0; i < total; i++) {
+                const p = processLead(leads[i], i).then(() => {
+                    pool.splice(pool.indexOf(p), 1);
+                });
+                pool.push(p);
+
+                if (pool.length >= concurrency) {
+                    await Promise.race(pool);
+                }
+            }
+            await Promise.all(pool);
+            setIsGenerating(false);
+            setStep('review');
+        };
+
+        runPool();
+    };
+
+
+    // STEP 3: SAVE & HANDOVER
+    const handleSaveAndActions = async (action) => {
+        // 1. Create List
+        const { data: userData } = await supabase.auth.getUser();
+        if (!userData?.user) return;
+
+        const timestamp = new Date().toLocaleString();
+
+        // A. Insert List
+        const { data: list, error: listError } = await supabase
+            .from('lists')
+            .insert({
+                name: `AI Generated List - ${timestamp}`,
+                headers: [...headers, 'ai_generated_body', 'ai_generated_subject'],
+                user_id: userData.user.id
+            })
+            .select()
+            .single();
+
+        if (listError || !list) {
+            alert("Error saving list: " + listError?.message);
+            return;
+        }
+
+        // B. Insert Leads (only successful ones?)
+        const leadsToSave = leads.map(l => ({
+            list_id: list.id,
+            data: {
+                ...l,
+                // Ensure specific keys exist for template mapping
+                ai_generated_body: l._ai_generated_body || "(Generation Failed)",
+                ai_generated_subject: l._ai_generated_subject || "Personalized Outreach"
+            }
+        }));
+
+        await supabase.from('leads').insert(leadsToSave);
+
+        // C. Create Template
+        const { data: template, error: tempError } = await supabase
+            .from('templates')
+            .insert({
+                name: `AI Template - ${timestamp}`,
+                subject: `{{ai_generated_subject}}`, // Use the generated subject
+                body: `{{ai_generated_body}}`, // Use the generated body
+                user_id: userData.user.id
+            })
+            .select()
+            .single();
+
+        // D. Handover to Main App
+        onComplete(action, list.id, template?.id);
+    };
+
+    return (
+        <div className="max-w-5xl mx-auto space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-500">
+            {/* Header Steps */}
+            <div className="flex items-center justify-between mb-8">
+                <div className="space-y-1">
+                    <h2 className="text-2xl font-bold tracking-tight">AI Personalization Engine</h2>
+                    <p className="text-muted-foreground">Generate unique, research-backed emails for every single lead.</p>
+                </div>
+                <div className="flex items-center gap-2">
+                    {['upload', 'config', 'generating', 'review'].map((s, i) => (
+                        <div key={s} className={`h-2 w-12 rounded-full transition-colors ${['upload', 'config', 'generating', 'review'].indexOf(step) >= i ? 'bg-indigo-600' : 'bg-slate-200'
+                            }`} />
+                    ))}
+                </div>
+            </div>
+
+            {/* STEP 1: UPLOAD */}
+            {step === 'upload' && (
+                <div
+                    className="border-2 border-dashed border-slate-300 rounded-xl p-12 flex flex-col items-center justify-center bg-slate-50 hover:bg-slate-100 transition-colors cursor-pointer"
+                    onClick={() => fileInputRef.current?.click()}
+                >
+                    <input
+                        type="file"
+                        ref={fileInputRef}
+                        onChange={handleFileUpload}
+                        accept=".csv"
+                        className="hidden"
+                    />
+                    <div className="p-4 bg-indigo-100 text-indigo-600 rounded-full mb-4">
+                        <Upload className="w-8 h-8" />
+                    </div>
+                    <h3 className="text-lg font-semibold text-slate-900">Upload Leads CSV</h3>
+                    <p className="text-slate-500 mt-2 text-center max-w-sm">
+                        Drag and drop your CSV file here, or click to browse.
+                        Ensure it has headers like 'Name', 'Company', 'Website'.
+                    </p>
+                </div>
+            )}
+
+            {/* STEP 2: CONFIG */}
+            {step === 'config' && (
+                <div className="bg-white border border-slate-200 rounded-xl p-8 shadow-sm max-w-2xl mx-auto">
+                    <h3 className="text-lg font-semibold mb-6 flex items-center gap-2">
+                        <Settings className="w-5 h-5 text-slate-500" /> Configuration
+                    </h3>
+
+                    <div className="space-y-6">
+                        <div>
+                            <label className="block text-sm font-medium text-slate-700 mb-2">
+                                Concurrent Generation Requests: <span className="text-indigo-600 font-bold">{concurrency}</span>
+                            </label>
+                            <input
+                                type="range"
+                                min="1"
+                                max="10"
+                                value={concurrency}
+                                onChange={(e) => setConcurrency(parseInt(e.target.value))}
+                                className="w-full h-2 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-indigo-600"
+                            />
+                            <p className="text-xs text-slate-500 mt-2">
+                                Higher concurrency speeds up processing but requires a robust webhook server.
+                            </p>
+                        </div>
+
+                        <div className="bg-slate-50 p-4 rounded-lg border border-slate-200">
+                            <h4 className="text-sm font-medium text-slate-700 mb-2">Wait! Check your file:</h4>
+                            <p className="text-sm text-slate-600">
+                                We found <strong>{leads.length}</strong> rows. <br />
+                                Columns: <span className="font-mono text-xs bg-slate-200 px-1 py-0.5 rounded">{headers.join(', ')}</span>
+                            </p>
+                        </div>
+
+                        <button
+                            onClick={startGeneration}
+                            className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-lg flex items-center justify-center gap-2 transition-all shadow-md hover:shadow-lg"
+                        >
+                            <Play className="w-4 h-4 fill-current" /> Start Generation Engine
+                        </button>
+                    </div>
+                </div>
+            )}
+
+            {/* STEP 3: GENERATING */}
+            {step === 'generating' && (
+                <div className="space-y-6">
+                    <div className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm">
+                        <div className="flex items-center justify-between mb-4">
+                            <div className="flex items-center gap-3">
+                                {isGenerating ? <Loader2 className="w-6 h-6 animate-spin text-indigo-600" /> : <CheckCircle className="w-6 h-6 text-green-600" />}
+                                <h3 className="text-lg font-semibold">
+                                    {isGenerating ? "Generating Content..." : "Generation Complete"}
+                                </h3>
+                            </div>
+                            <span className="font-mono text-sm text-slate-500">
+                                {progress.processed} / {progress.total}
+                            </span>
+                        </div>
+
+                        <div className="h-4 w-full bg-slate-100 rounded-full overflow-hidden mb-6">
+                            <div
+                                className="h-full bg-indigo-600 transition-all duration-300 ease-out"
+                                style={{ width: `${(progress.processed / progress.total) * 100}%` }}
+                            />
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-4">
+                            <div className="p-3 bg-green-50 text-green-700 text-sm font-medium rounded border border-green-100 flex items-center gap-2">
+                                <CheckCircle className="w-4 h-4" /> Success: {progress.successful}
+                            </div>
+                            <div className="p-3 bg-red-50 text-red-700 text-sm font-medium rounded border border-red-100 flex items-center gap-2">
+                                <AlertCircle className="w-4 h-4" /> Failed: {progress.failed}
+                            </div>
+                        </div>
+                    </div>
+
+                    <div className="bg-slate-900 text-slate-300 p-4 rounded-xl font-mono text-xs h-64 overflow-y-auto">
+                        {leads.map((lead, i) => (
+                            <div key={i} className={`mb-1 ${lead._status === 'pending' ? 'opacity-30' :
+                                lead._status === 'processing' ? 'text-yellow-400' :
+                                    lead._status === 'failed' ? 'text-red-400' : 'text-green-400'
+                                }`}>
+                                [{lead._status.toUpperCase()}] Row {i + 1}: {lead[headers[0]] || 'Unknown Lead'}
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            )}
+
+            {/* STEP 4: REVIEW */}
+            {step === 'review' && (
+                <div className="space-y-6">
+                    <div className="flex items-center justify-between">
+                        <h3 className="text-xl font-semibold">Review Generated Content</h3>
+                        <div className="flex items-center gap-3">
+                            <button
+                                onClick={() => handleSaveAndActions('schedule')}
+                                className="px-5 py-2.5 bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 font-medium rounded-lg flex items-center gap-2 shadow-sm"
+                            >
+                                <Settings className="w-4 h-4" /> Schedule Campaign
+                            </button>
+                            <button
+                                onClick={() => handleSaveAndActions('manual')}
+                                className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-medium rounded-lg flex items-center gap-2 shadow-md"
+                            >
+                                <Send className="w-4 h-4" /> Send Immediately
+                            </button>
+                        </div>
+                    </div>
+
+                    <div className="bg-white border border-slate-200 rounded-xl shadow-sm overflow-hidden">
+                        <div className="overflow-x-auto">
+                            <table className="w-full text-sm text-left">
+                                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-medium">
+                                    <tr>
+                                        {headers.slice(0, 2).map(h => <th key={h} className="px-6 py-4">{h}</th>)}
+                                        <th className="px-6 py-4">AI Subject</th>
+                                        <th className="px-6 py-4 w-1/2">AI Email Body</th>
+                                    </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100">
+                                    {leads.slice(0, 50).map((lead, i) => (
+                                        <tr key={i} className="hover:bg-slate-50/50">
+                                            {headers.slice(0, 2).map(h => (
+                                                <td key={h} className="px-6 py-4 font-medium text-slate-900 border-r border-slate-100">
+                                                    {typeof lead[h] === 'object' ? JSON.stringify(lead[h]) : String(lead[h] || '')}
+                                                </td>
+                                            ))}
+                                            <td className="px-6 py-4 text-slate-700 font-semibold text-sm border-r border-slate-100">
+                                                {String(lead._ai_generated_subject || '(Pending...)')}
+                                            </td>
+                                            <td className="px-6 py-4 text-slate-600 font-mono text-xs whitespace-pre-wrap max-h-32 overflow-hidden block">
+                                                {String(lead._ai_generated_body || '(Pending...)')}
+                                            </td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                            {leads.length > 50 && (
+                                <div className="p-4 text-center text-xs text-muted-foreground bg-slate-50 border-t border-slate-200">
+                                    Showing first 50 of {leads.length} rows...
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                </div>
+            )}
+        </div>
+    );
+};
+
+export default AIPersonalizer;
